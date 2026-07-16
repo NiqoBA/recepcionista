@@ -76,7 +76,10 @@ function toCards(
  * Throws on HTTP/network/stream errors so the caller can appendError + setBusy(false).
  */
 export async function sendChatMessage(args: SendChatArgs): Promise<void> {
-  const url = `${args.apiBase.replace(/\/$/, "")}/api/chat`;
+  // Empty apiBase → relative /api/chat (same origin). Explicit base for
+  // cross-origin embeds on customer domains.
+  const base = args.apiBase.replace(/\/$/, "");
+  const url = base ? `${base}/api/chat` : "/api/chat";
 
   const res = await fetch(url, {
     method: "POST",

@@ -7,6 +7,7 @@
  *   npx tsx scripts/ingest.ts --domain=ejemplo-inmobiliaria.com
  *   npx tsx scripts/ingest.ts --domain=hotel.uy --vertical=hotel
  *   npx tsx scripts/ingest.ts --domain=ejemplo.com --max-pages=50 --site-id=<uuid>
+ *   npx tsx scripts/ingest.ts --domain=prop.com.uy --seeds="https://prop.com.uy/..." --tenant-name=PROP --max-pages=180
  */
 
 import { createClient, type SupabaseClient } from "@supabase/supabase-js";
@@ -119,6 +120,10 @@ interface CliArgs {
   vertical: Vertical;
   siteId: string | null;
   maxPages: number;
+  /** When set, discovery walks these listing seeds with ?page=N (no sitemap). */
+  seeds: string[];
+  /** Display name for a newly created tenant (e.g. "PROP"). */
+  tenantName: string | null;
 }
 
 function parseArgs(argv: string[]): CliArgs {
@@ -135,7 +140,7 @@ function parseArgs(argv: string[]): CliArgs {
   const domainRaw = get("domain");
   if (!domainRaw) {
     console.error(
-      "Usage: npx tsx scripts/ingest.ts --domain=ejemplo.com [--vertical=real_estate|hotel] [--max-pages=N] [--site-id=uuid]",
+      "Usage: npx tsx scripts/ingest.ts --domain=ejemplo.com [--vertical=real_estate|hotel] [--max-pages=N] [--site-id=uuid] [--seeds=url1,url2] [--tenant-name=NAME]",
     );
     process.exit(1);
   }
@@ -146,10 +151,20 @@ function parseArgs(argv: string[]): CliArgs {
     process.exit(1);
   }
 
+  const seedsRaw = get("seeds");
+  const seeds = seedsRaw
+    ? seedsRaw
+        .split(",")
+        .map((s) => s.trim())
+        .filter(Boolean)
+    : [];
+
   const maxPagesRaw = get("max-pages");
   const maxPages = maxPagesRaw
     ? Number.parseInt(maxPagesRaw, 10)
-    : DEFAULT_MAX_PAGES[vertical];
+    : seeds.length > 0
+      ? 180
+      : DEFAULT_MAX_PAGES[vertical];
   if (!Number.isFinite(maxPages) || maxPages < 1) {
     console.error("--max-pages must be a positive integer");
     process.exit(1);
@@ -160,6 +175,8 @@ function parseArgs(argv: string[]): CliArgs {
     vertical,
     siteId: get("site-id") ?? null,
     maxPages,
+    seeds,
+    tenantName: get("tenant-name") ?? null,
   };
 }
 
@@ -425,6 +442,214 @@ function normalizeWhitespace(text: string): string {
   return text.replace(/\s+/g, " ").trim();
 }
 
+// ---------------------------------------------------------------------------
+// Structured property metadata (JSON-LD + visible text fallbacks)
+// ---------------------------------------------------------------------------
+
+interface PropertyStructuredMeta {
+  precio_usd?: number;
+  sku?: string;
+  barrio?: string;
+  tipo_operacion?: "venta" | "alquiler";
+  dormitorios?: number;
+  banos?: number;
+  m2?: number;
+}
+
+type JsonLdNode = Record<string, unknown>;
+
+function asJsonLdArray(raw: unknown): JsonLdNode[] {
+  if (Array.isArray(raw)) {
+    return raw.filter(
+      (x): x is JsonLdNode => typeof x === "object" && x !== null && !Array.isArray(x),
+    );
+  }
+  if (typeof raw === "object" && raw !== null && !Array.isArray(raw)) {
+    return [raw as JsonLdNode];
+  }
+  return [];
+}
+
+function parseJsonLdBlocks(html: string): JsonLdNode[] {
+  const $ = cheerio.load(html);
+  const nodes: JsonLdNode[] = [];
+  $('script[type="application/ld+json"]').each((_, el) => {
+    const raw = $(el).contents().text().trim();
+    if (!raw) return;
+    try {
+      nodes.push(...asJsonLdArray(JSON.parse(raw) as unknown));
+    } catch {
+      /* ignore malformed JSON-LD */
+    }
+  });
+  return nodes;
+}
+
+function jsonLdType(node: JsonLdNode): string {
+  const t = node["@type"];
+  if (typeof t === "string") return t;
+  if (Array.isArray(t) && typeof t[0] === "string") return t[0];
+  return "";
+}
+
+function parseUsdPrice(value: unknown): number | undefined {
+  if (typeof value === "number" && Number.isFinite(value)) return value;
+  if (typeof value === "string") {
+    const cleaned = value.replace(/[^\d.]/g, "");
+    const n = Number.parseFloat(cleaned);
+    if (Number.isFinite(n) && n > 0) return n;
+  }
+  return undefined;
+}
+
+function barrioFromBreadcrumb(nodes: JsonLdNode[]): string | undefined {
+  const crumb = nodes.find((n) => jsonLdType(n) === "BreadcrumbList");
+  if (!crumb) return undefined;
+  const items = crumb.itemListElement;
+  if (!Array.isArray(items)) return undefined;
+
+  const names: string[] = [];
+  for (const item of items) {
+    if (typeof item !== "object" || item === null) continue;
+    const name = (item as JsonLdNode).name;
+    if (typeof name === "string" && name.trim()) names.push(name.trim());
+  }
+
+  // Typical PROP trail: Inicio › Comprar/Alquilar › Montevideo › Barrio › Tipo › …
+  const skip = /^(inicio|home|comprar|alquilar|venta|alquiler|montevideo|uruguay|apartamento|casa|local|terreno|oficina)$/i;
+  for (let i = 0; i < names.length; i++) {
+    if (i >= 3 && !skip.test(names[i])) return names[i];
+  }
+  // Fallback: 4th crumb (1-indexed position 4)
+  if (names.length >= 4 && !skip.test(names[3])) return names[3];
+  return undefined;
+}
+
+function extractPropertyMetaFromJsonLd(html: string): PropertyStructuredMeta {
+  const nodes = parseJsonLdBlocks(html);
+  const meta: PropertyStructuredMeta = {};
+
+  const product = nodes.find((n) => {
+    const t = jsonLdType(n);
+    return t === "Product" || t === "RealEstateListing" || t === "Apartment" || t === "House";
+  });
+
+  if (product) {
+    if (typeof product.sku === "string" && product.sku.trim()) {
+      meta.sku = product.sku.trim();
+    }
+    const offers = product.offers;
+    if (typeof offers === "object" && offers !== null && !Array.isArray(offers)) {
+      const offer = offers as JsonLdNode;
+      const currency =
+        typeof offer.priceCurrency === "string" ? offer.priceCurrency.toUpperCase() : "";
+      const price = parseUsdPrice(offer.price);
+      if (price !== undefined && (currency === "USD" || currency === "")) {
+        meta.precio_usd = price;
+      }
+    }
+  }
+
+  const barrio = barrioFromBreadcrumb(nodes);
+  if (barrio) meta.barrio = barrio;
+
+  return meta;
+}
+
+function extractPropertyMetaFromText(text: string): PropertyStructuredMeta {
+  const meta: PropertyStructuredMeta = {};
+
+  const dorm =
+    text.match(/\b(\d+)\s*Dorms?\b/i) ??
+    text.match(/\b(\d+)\s*dormitorio/i);
+  if (dorm) {
+    const n = Number.parseInt(dorm[1], 10);
+    if (Number.isFinite(n)) meta.dormitorios = n;
+  }
+
+  const banos =
+    text.match(/\b(\d+)\s*Baños?\b/i) ??
+    text.match(/\b(\d+)\s*baño/i);
+  if (banos) {
+    const n = Number.parseInt(banos[1], 10);
+    if (Number.isFinite(n)) meta.banos = n;
+  }
+
+  const m2 =
+    text.match(/M[²2]\s*totales?\s*:\s*(\d+[.,]?\d*)/i) ??
+    text.match(/\b(\d+[.,]?\d*)\s*m[²2]\b/i);
+  if (m2) {
+    const n = Number.parseFloat(m2[1].replace(",", "."));
+    if (Number.isFinite(n) && n > 0) meta.m2 = n;
+  }
+
+  if (meta.precio_usd === undefined) {
+    const price =
+      text.match(/USD\s*([\d.]+)/i) ?? text.match(/U\$S\s*([\d.]+)/i);
+    if (price) {
+      const n = Number.parseFloat(price[1].replace(/\./g, "").replace(",", "."));
+      // PROP formats thousands with dots: 119.900 → need strip dots as thousands
+      const asThousands = Number.parseFloat(price[1].replace(/\./g, ""));
+      if (Number.isFinite(asThousands) && asThousands >= 1000) {
+        meta.precio_usd = asThousands;
+      } else if (Number.isFinite(n) && n > 0) {
+        meta.precio_usd = n;
+      }
+    }
+  }
+
+  return meta;
+}
+
+function isPropFichaPath(pathname: string): boolean {
+  return /\/propiedades\/venta-/i.test(pathname);
+}
+
+function mergePropertyMeta(
+  fromLd: PropertyStructuredMeta,
+  fromText: PropertyStructuredMeta,
+  url: string,
+): PropertyStructuredMeta {
+  const meta: PropertyStructuredMeta = {
+    ...fromText,
+    ...Object.fromEntries(
+      Object.entries(fromLd).filter(([, v]) => v !== undefined && v !== ""),
+    ),
+  };
+
+  if (!meta.tipo_operacion) {
+    if (/\/propiedades\/venta-/i.test(url) || /comprar/i.test(url)) {
+      meta.tipo_operacion = "venta";
+    } else if (/\/propiedades\/alquiler-/i.test(url) || /alquilar/i.test(url)) {
+      meta.tipo_operacion = "alquiler";
+    }
+  }
+
+  // Prefer JSON-LD price/sku/barrio when present
+  if (fromLd.precio_usd !== undefined) meta.precio_usd = fromLd.precio_usd;
+  if (fromLd.sku) meta.sku = fromLd.sku;
+  if (fromLd.barrio) meta.barrio = fromLd.barrio;
+
+  return meta;
+}
+
+function extractPropertyStructuredMeta(
+  html: string,
+  text: string,
+  url: string,
+): PropertyStructuredMeta | undefined {
+  try {
+    if (!isPropFichaPath(new URL(url).pathname)) return undefined;
+  } catch {
+    return undefined;
+  }
+  return mergePropertyMeta(
+    extractPropertyMetaFromJsonLd(html),
+    extractPropertyMetaFromText(text),
+    url,
+  );
+}
+
 function countSentences(text: string): number {
   const matches = text.match(/[.!?¡¿](?:\s|$)/g);
   return matches?.length ?? 0;
@@ -581,6 +806,15 @@ interface PageContent {
   title: string;
   text: string;
   method: "cheerio" | "playwright";
+  propertyMeta?: PropertyStructuredMeta;
+}
+
+function withPropertyMeta(
+  page: Omit<PageContent, "propertyMeta">,
+  html: string,
+): PageContent {
+  const propertyMeta = extractPropertyStructuredMeta(html, page.text, page.url);
+  return propertyMeta ? { ...page, propertyMeta } : page;
 }
 
 async function extractPage(
@@ -612,12 +846,15 @@ async function extractPage(
       console.log(`  ✗ still no useful text after Playwright`);
       return null;
     }
-    return {
-      url: canonicalFromHtml(pw.html, pw.finalUrl, domain),
-      title: extracted.title,
-      text: extracted.text,
-      method: "playwright",
-    };
+    return withPropertyMeta(
+      {
+        url: canonicalFromHtml(pw.html, pw.finalUrl, domain),
+        title: extracted.title,
+        text: extracted.text,
+        method: "playwright",
+      },
+      pw.html,
+    );
   }
 
   const extracted = extractCleanText(staticResult.html);
@@ -629,12 +866,15 @@ async function extractPage(
   );
 
   if (!decision.needed) {
-    return {
-      url: canonUrl,
-      title: extracted.title,
-      text: extracted.text,
-      method: "cheerio",
-    };
+    return withPropertyMeta(
+      {
+        url: canonUrl,
+        title: extracted.title,
+        text: extracted.text,
+        method: "cheerio",
+      },
+      staticResult.html,
+    );
   }
 
   console.log(`  ↪ Playwright fallback: ${decision.reason}`);
@@ -647,12 +887,15 @@ async function extractPage(
     }
     console.log(`  ⚠ Playwright failed (${pw.error}), keeping Cheerio text`);
     if (extracted.text.length < 50) return null;
-    return {
-      url: canonUrl,
-      title: extracted.title,
-      text: extracted.text,
-      method: "cheerio",
-    };
+    return withPropertyMeta(
+      {
+        url: canonUrl,
+        title: extracted.title,
+        text: extracted.text,
+        method: "cheerio",
+      },
+      staticResult.html,
+    );
   }
 
   const pwExtracted = extractCleanText(pw.html);
@@ -661,20 +904,26 @@ async function extractPage(
     pwExtracted.text.length > extracted.text.length * 1.2 ||
     extracted.text.length < MIN_USEFUL_CHARS
   ) {
-    return {
-      url: pwCanon,
-      title: pwExtracted.title || extracted.title,
-      text: pwExtracted.text,
-      method: "playwright",
-    };
+    return withPropertyMeta(
+      {
+        url: pwCanon,
+        title: pwExtracted.title || extracted.title,
+        text: pwExtracted.text,
+        method: "playwright",
+      },
+      pw.html,
+    );
   }
 
-  return {
-    url: canonUrl,
-    title: extracted.title,
-    text: extracted.text,
-    method: "cheerio",
-  };
+  return withPropertyMeta(
+    {
+      url: canonUrl,
+      title: extracted.title,
+      text: extracted.text,
+      method: "cheerio",
+    },
+    staticResult.html,
+  );
 }
 
 async function ensureBrowser(ref: {
@@ -860,11 +1109,163 @@ function collectLinks(
     .sort((a, b) => b.score - a.score);
 }
 
+async function discoverFromSeeds(
+  domain: string,
+  seeds: string[],
+  maxPages: number,
+  browserRef: { current: Browser | null },
+): Promise<string[]> {
+  console.log(`\n🔍 Seed discovery (max=${maxPages}, seeds=${seeds.length})`);
+
+  const fichaUrls = new Set<string>();
+  const bySeedLabel = new Map<string, number>();
+
+  const extractFichaLinks = (html: string, baseUrl: string): string[] => {
+    const $ = cheerio.load(html);
+    const found: string[] = [];
+    $("a[href]").each((_, el) => {
+      const href = $(el).attr("href");
+      if (!href) return;
+      let absolute: URL;
+      try {
+        absolute = new URL(href, baseUrl);
+      } catch {
+        return;
+      }
+      const canon = canonicalizeUrl(absolute.toString(), domain);
+      if (!canon) return;
+      if (!isPropFichaPath(new URL(canon).pathname)) return;
+      // Strip query from fichas — listing ?page= must not leak onto detail URLs
+      try {
+        const u = new URL(canon);
+        u.search = "";
+        found.push(u.toString().replace(/\/$/, ""));
+      } catch {
+        found.push(canon);
+      }
+    });
+    return [...new Set(found)];
+  };
+
+  const seedLabel = (seedUrl: string): string => {
+    try {
+      const parts = new URL(seedUrl).pathname.split("/").filter(Boolean);
+      // .../comprar/montevideo/cordon/apartamento → cordon
+      const barrioIdx = parts.indexOf("montevideo");
+      if (barrioIdx >= 0 && parts[barrioIdx + 1]) return parts[barrioIdx + 1];
+      return parts[parts.length - 2] ?? seedUrl;
+    } catch {
+      return seedUrl;
+    }
+  };
+
+  for (const seedRaw of seeds) {
+    const seedCanon = canonicalizeUrl(seedRaw, domain);
+    if (!seedCanon) {
+      console.log(`  ✗ invalid seed (wrong host?): ${seedRaw}`);
+      continue;
+    }
+
+    const label = seedLabel(seedCanon);
+    let seedNew = 0;
+    console.log(`\n  seed [${label}]: ${seedCanon}`);
+
+    for (let page = 1; page <= 50; page++) {
+      const pageUrl =
+        page === 1
+          ? seedCanon.replace(/\?page=\d+$/i, "").replace(/\?$/, "")
+          : (() => {
+              const u = new URL(seedCanon);
+              u.searchParams.set("page", String(page));
+              return u.toString();
+            })();
+
+      const res = await fetchHtmlStatic(pageUrl);
+      if (!res.ok) {
+        console.log(`    page ${page}: fetch failed (${res.error ?? res.status}) — stop`);
+        break;
+      }
+
+      const links = extractFichaLinks(res.html, res.finalUrl || pageUrl);
+      let newOnPage = 0;
+      for (const link of links) {
+        if (!fichaUrls.has(link)) {
+          fichaUrls.add(link);
+          newOnPage += 1;
+          seedNew += 1;
+        }
+      }
+      console.log(
+        `    page ${page}: ${links.length} ficha links, ${newOnPage} new (seed total ${seedNew})`,
+      );
+      if (newOnPage === 0) break;
+    }
+
+    bySeedLabel.set(label, (bySeedLabel.get(label) ?? 0) + seedNew);
+  }
+
+  console.log(`\n  fichas by seed barrio:`);
+  for (const [label, count] of bySeedLabel) {
+    console.log(`    · ${label}: ${count}`);
+  }
+  console.log(`  fichas total: ${fichaUrls.size}`);
+
+  // Institutional: home + contacto + nosotros (if linked)
+  const institutional: string[] = [];
+  const home = `${originOf(domain)}/`;
+  console.log(`\n  fetching home for institutional links: ${home}`);
+  const staticHome = await fetchHtmlStatic(home);
+  let homeHtml = "";
+  let homeFinal = home;
+  if (staticHome.ok) {
+    homeHtml = staticHome.html;
+    homeFinal = staticHome.finalUrl;
+  } else if (!staticHome.httpError) {
+    const browser = await ensureBrowser(browserRef);
+    const pw = await fetchHtmlPlaywright(browser, home);
+    if (pw.ok) {
+      homeHtml = pw.html;
+      homeFinal = pw.finalUrl;
+    }
+  }
+
+  const homeCanon = canonicalizeUrl(homeFinal, domain) ?? home;
+  institutional.push(homeCanon);
+
+  if (homeHtml) {
+    const links = collectLinks(homeHtml, homeFinal, domain);
+    const instRe =
+      /\/(contacto|contact|nosotros|about|quienes|empresa|equipo)\b/i;
+    for (const { url } of links) {
+      const path = new URL(url).pathname;
+      if (instRe.test(path)) institutional.push(url);
+    }
+  }
+
+  const uniqueInst = [...new Set(institutional)];
+  console.log(`  institutional: ${uniqueInst.length}`);
+  for (const u of uniqueInst) console.log(`    + ${u}`);
+
+  // Fichas first, then institutional — never include listing hubs
+  const ordered = [...fichaUrls].sort((a, b) => a.localeCompare(b));
+  const selected = [...ordered, ...uniqueInst].slice(0, maxPages);
+
+  console.log(
+    `\n  → selected ${selected.length} / max ${maxPages} (fichas=${ordered.length}, institutional=${uniqueInst.length})`,
+  );
+  return selected;
+}
+
 async function discoverUrls(
   domain: string,
   maxPages: number,
   browserRef: { current: Browser | null },
+  seeds: string[] = [],
 ): Promise<string[]> {
+  if (seeds.length > 0) {
+    return discoverFromSeeds(domain, seeds, maxPages, browserRef);
+  }
+
   const home = `${originOf(domain)}/`;
   console.log(`\n🔍 Discovering URLs (max=${maxPages})`);
 
@@ -958,17 +1359,36 @@ interface TextChunk {
     chunk_index: number;
     method: "cheerio" | "playwright";
     page_type: PageType;
+    precio_usd?: number;
+    sku?: string;
+    barrio?: string;
+    tipo_operacion?: "venta" | "alquiler";
+    dormitorios?: number;
+    banos?: number;
+    m2?: number;
   };
 }
 
 function classifyPageType(url: string): PageType {
   try {
     const path = new URL(url).pathname.toLowerCase();
-    if (/\/inmuebles\b/.test(path) || /\/(propiedad|propiedades|listing|listings|habitacion|habitaciones|room|rooms)\b/.test(path)) {
+    // PROP (and similar) detail slugs
+    if (isPropFichaPath(path) || /\/inmuebles\b/.test(path)) {
       return "property";
     }
-    if (/\/(categorias|publicaciones|categoria)\b/.test(path)) {
+    // Listing hubs / category filters — not detail pages
+    if (
+      /\/propiedades\/(comprar|alquilar)(\/|$)/i.test(path) ||
+      /\/(categorias|publicaciones|categoria)\b/.test(path)
+    ) {
       return "hub";
+    }
+    if (
+      /\/(propiedad|propiedades|listing|listings|habitacion|habitaciones|room|rooms)\b/.test(
+        path,
+      )
+    ) {
+      return "property";
     }
   } catch {
     /* fall through */
@@ -986,6 +1406,7 @@ function chunkText(
   title: string,
   method: "cheerio" | "playwright",
   pageType: PageType,
+  propertyMeta?: PropertyStructuredMeta,
 ): TextChunk[] {
   const minChars = CHUNK_MIN_TOKENS * CHARS_PER_TOKEN;
   const maxChars = CHUNK_MAX_TOKENS * CHARS_PER_TOKEN;
@@ -997,6 +1418,15 @@ function chunkText(
   const chunks: TextChunk[] = [];
   let buffer = "";
 
+  const baseMeta = (): TextChunk["metadata"] => ({
+    source_url: sourceUrl,
+    title,
+    chunk_index: chunks.length,
+    method,
+    page_type: pageType,
+    ...(propertyMeta ?? {}),
+  });
+
   const flush = () => {
     const content = buffer.trim();
     if (content.length < 40) {
@@ -1006,13 +1436,7 @@ function chunkText(
     chunks.push({
       content,
       source_url: sourceUrl,
-      metadata: {
-        source_url: sourceUrl,
-        title,
-        chunk_index: chunks.length,
-        method,
-        page_type: pageType,
-      },
+      metadata: baseMeta(),
     });
   };
 
@@ -1037,13 +1461,7 @@ function chunkText(
       chunks.push({
         content: slice,
         source_url: sourceUrl,
-        metadata: {
-          source_url: sourceUrl,
-          title,
-          chunk_index: chunks.length,
-          method,
-          page_type: pageType,
-        },
+        metadata: baseMeta(),
       });
     }
   }
@@ -1120,7 +1538,7 @@ async function ensureSite(
 
   const { data: tenant, error: tenantErr } = await supabase
     .from("tenants")
-    .insert({ name: args.domain, plan: "free" })
+    .insert({ name: args.tenantName?.trim() || args.domain, plan: "free" })
     .select("id")
     .single();
   if (tenantErr || !tenant) {
@@ -1134,6 +1552,7 @@ async function ensureSite(
       url: siteUrl,
       vertical: args.vertical,
       crawl_status: "crawling",
+      has_structured_metadata: false,
     })
     .select("id")
     .single();
@@ -1141,7 +1560,9 @@ async function ensureSite(
     throw new Error(`Failed to create site: ${siteErr?.message}`);
   }
 
-  console.log(`Created tenant=${tenant.id} site=${site.id}`);
+  console.log(
+    `Created tenant=${tenant.id} (${args.tenantName?.trim() || args.domain}) site=${site.id}`,
+  );
   return { tenantId: tenant.id as string, siteId: site.id as string };
 }
 
@@ -1186,12 +1607,22 @@ async function main(): Promise<void> {
   console.log(`   domain    = ${args.domain}`);
   console.log(`   vertical  = ${args.vertical}`);
   console.log(`   max-pages = ${args.maxPages}`);
+  if (args.tenantName) console.log(`   tenant    = ${args.tenantName}`);
+  if (args.seeds.length > 0) {
+    console.log(`   seeds     = ${args.seeds.length}`);
+    for (const s of args.seeds) console.log(`             · ${s}`);
+  }
 
   const { siteId } = await ensureSite(supabase, args);
   const browserRef: { current: Browser | null } = { current: null };
 
   try {
-    const urls = await discoverUrls(args.domain, args.maxPages, browserRef);
+    const urls = await discoverUrls(
+      args.domain,
+      args.maxPages,
+      browserRef,
+      args.seeds,
+    );
 
     console.log(
       `\n📄 Extracting content (${urls.length} pages, concurrency=${FETCH_CONCURRENCY})`,
@@ -1205,8 +1636,11 @@ async function main(): Promise<void> {
         console.log(`\n[${i + 1}/${urls.length}] ${url}`);
         const page = await extractPage(url, args.domain, browserRef);
         if (!page) return null;
+        const metaBits = page.propertyMeta
+          ? ` · sku=${page.propertyMeta.sku ?? "?"} · USD=${page.propertyMeta.precio_usd ?? "?"} · barrio=${page.propertyMeta.barrio ?? "?"}`
+          : "";
         console.log(
-          `  ✓ ${page.method} · ${page.text.length} chars · "${page.title.slice(0, 60)}"`,
+          `  ✓ ${page.method} · ${page.text.length} chars · "${page.title.slice(0, 60)}"${metaBits}`,
         );
         return page;
       },
@@ -1228,21 +1662,30 @@ async function main(): Promise<void> {
       hub: 0,
       institutional: 0,
     };
+    let metaPopulated = 0;
     for (const page of uniquePages) {
       const pageType = classifyPageType(page.url);
       pageTypeCounts[pageType] += 1;
+      if (
+        page.propertyMeta?.precio_usd !== undefined &&
+        page.propertyMeta.sku &&
+        page.propertyMeta.barrio
+      ) {
+        metaPopulated += 1;
+      }
       const parts = chunkText(
         page.text,
         page.url,
         page.title,
         page.method,
         pageType,
+        pageType === "property" ? page.propertyMeta : undefined,
       );
       allChunks.push(...parts);
     }
 
-    const inmueblesPages = uniquePages.filter((p) =>
-      /\/inmuebles\//i.test(p.url),
+    const propertyPages = uniquePages.filter(
+      (p) => classifyPageType(p.url) === "property",
     );
 
     console.log(
@@ -1251,7 +1694,9 @@ async function main(): Promise<void> {
     console.log(
       `   page_types: property=${pageTypeCounts.property} hub=${pageTypeCounts.hub} institutional=${pageTypeCounts.institutional}`,
     );
-    console.log(`   /inmuebles/ pages kept: ${inmueblesPages.length}`);
+    console.log(
+      `   property pages with precio+sku+barrio: ${metaPopulated}/${propertyPages.length}`,
+    );
 
     if (allChunks.length === 0) {
       await supabase
@@ -1302,6 +1747,7 @@ async function main(): Promise<void> {
       .update({
         crawl_status: "completed",
         last_crawled_at: new Date().toISOString(),
+        has_structured_metadata: metaPopulated > 0,
       })
       .eq("id", siteId);
 
@@ -1314,7 +1760,7 @@ async function main(): Promise<void> {
     console.log(
       `   pages    = ${uniquePages.length} (cheerio=${cheerioCount}, playwright=${pwCount}, skipped=${skipped})`,
     );
-    console.log(`   inmuebles= ${inmueblesPages.length}`);
+    console.log(`   properties= ${propertyPages.length}`);
     console.log(`   chunks   = ${allChunks.length}`);
     console.log(`   site_id  = ${siteId}`);
     console.log(`   elapsed  = ${elapsedSec}s`);

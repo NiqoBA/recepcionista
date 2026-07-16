@@ -16,8 +16,10 @@ function readConfig(script: HTMLScriptElement): BootConfig | null {
     console.error("[recepcionista] missing data-tenant-id on script tag");
     return null;
   }
-  const apiBase =
-    script.getAttribute("data-api-base")?.trim() || window.location.origin;
+  const rawApiBase = script.getAttribute("data-api-base")?.trim() ?? "";
+  // Empty / missing → same-origin relative URLs (works on Vercel demos).
+  // Explicit absolute URL → cross-origin embed on a real customer site.
+  const apiBase = rawApiBase;
   const businessName =
     script.getAttribute("data-business-name")?.trim() || "Asistente";
   const whatsappNumber =

@@ -29,10 +29,16 @@ const ZONAS_UY = [
   "atlantida",
   "maldonado",
   "pocitos",
+  "cordon",
+  "cordón",
   "malvin",
   "centro",
   "parque batlle",
 ];
+
+function stripAccents(s: string): string {
+  return s.normalize("NFD").replace(/\p{M}/gu, "");
+}
 
 function parseNumberLoose(raw: string): number {
   const cleaned = raw.replace(/\./g, "").replace(/,/g, ".");
@@ -50,6 +56,7 @@ function detectCurrency(message: string, nearIndex: number): Currency | undefine
 
 export function parseQueryFilters(message: string): QueryFilters {
   const text = message.toLowerCase();
+  const textNorm = stripAccents(text);
 
   let operacion: QueryFilters["operacion"];
   if (/\b(alquil(ar|er)|renta|rentar)\b/i.test(text)) operacion = "alquiler";
@@ -67,8 +74,10 @@ export function parseQueryFilters(message: string): QueryFilters {
   let zona: string | undefined;
   const sortedZonas = [...ZONAS_UY].sort((a, b) => b.length - a.length);
   for (const z of sortedZonas) {
-    if (text.includes(z)) {
-      zona = z;
+    const zNorm = stripAccents(z.toLowerCase());
+    if (textNorm.includes(zNorm) || text.includes(z)) {
+      // Canonical unaccented form for SQL ILIKE / translate matching
+      zona = zNorm;
       break;
     }
   }
@@ -79,25 +88,44 @@ export function parseQueryFilters(message: string): QueryFilters {
   let priceStrict = false;
 
   const hasta = text.match(
-    /hasta\s*(?:us\s*\$|usd|uyu|\$|d[oó]lares?|pesos?)?\s*([\d.,]+)/i,
+    /hasta\s*(?:us\s*\$|usd|uyu|\$|d[oó]lares?|pesos?)?\s*([\d.,]+)\s*(mil)?/i,
   );
   if (hasta && hasta.index !== undefined) {
-    const n = parseNumberLoose(hasta[1]);
+    let n = parseNumberLoose(hasta[1]);
+    if (hasta[2] && n < 10000) n *= 1000;
     if (Number.isFinite(n)) {
       precioMax = n;
-      currency = detectCurrency(text, hasta.index);
+      currency = detectCurrency(text, hasta.index) ?? (hasta[2] ? "USD" : undefined);
+      priceStrict = currency !== undefined;
+    }
+  }
+
+  const menosDe = text.match(
+    /menos\s+de\s*(?:us\s*\$|usd|uyu|\$|d[oó]lares?|pesos?)?\s*([\d.,]+)\s*(mil)?/i,
+  );
+  if (menosDe && menosDe.index !== undefined && precioMax === undefined) {
+    let n = parseNumberLoose(menosDe[1]);
+    if (menosDe[2] && n < 10000) n *= 1000;
+    if (Number.isFinite(n)) {
+      precioMax = n;
+      currency =
+        detectCurrency(text, menosDe.index) ?? (menosDe[2] ? "USD" : undefined);
       priceStrict = currency !== undefined;
     }
   }
 
   const desde = text.match(
-    /desde\s*(?:us\s*\$|usd|uyu|\$|d[oó]lares?|pesos?)?\s*([\d.,]+)/i,
+    /desde\s*(?:us\s*\$|usd|uyu|\$|d[oó]lares?|pesos?)?\s*([\d.,]+)\s*(mil)?/i,
   );
   if (desde && desde.index !== undefined) {
-    const n = parseNumberLoose(desde[1]);
+    let n = parseNumberLoose(desde[1]);
+    if (desde[2] && n < 10000) n *= 1000;
     if (Number.isFinite(n)) {
       precioMin = n;
-      if (!currency) currency = detectCurrency(text, desde.index);
+      if (!currency) {
+        currency =
+          detectCurrency(text, desde.index) ?? (desde[2] ? "USD" : undefined);
+      }
       priceStrict = currency !== undefined;
     }
   }
@@ -184,7 +212,9 @@ export function applyHardFilters(
       if (/\balquiler\b/i.test(h) && !/\bventa\b/i.test(h)) return false;
     }
 
-    if (filters.zona && !h.includes(filters.zona.toLowerCase())) return false;
+    if (filters.zona && !stripAccents(h).includes(filters.zona.toLowerCase())) {
+      return false;
+    }
 
     if (filters.dormitorios !== undefined) {
       const d = filters.dormitorios;
@@ -218,6 +248,49 @@ export function applyHardFilters(
 
     return true;
   });
+}
+
+/** Params for match_chunks_filtered RPC (null = no constraint). */
+export interface StructuredMatchFilters {
+  filter_barrio: string | null;
+  filter_dormitorios: number | null;
+  filter_precio_min: number | null;
+  filter_precio_max: number | null;
+  filter_operacion: string | null;
+}
+
+/**
+ * Build SQL filter args from parsed query filters.
+ * Price bounds only apply when priceStrict (explicit USD/"mil" budget).
+ */
+export function toStructuredMatchFilters(
+  filters: QueryFilters,
+): StructuredMatchFilters {
+  const applyPrice =
+    filters.priceStrict &&
+    filters.currency !== "UYU" &&
+    (filters.precioMin !== undefined || filters.precioMax !== undefined);
+
+  return {
+    filter_barrio: filters.zona ?? null,
+    filter_dormitorios:
+      filters.dormitorios !== undefined ? filters.dormitorios : null,
+    filter_precio_min:
+      applyPrice && filters.precioMin !== undefined ? filters.precioMin : null,
+    filter_precio_max:
+      applyPrice && filters.precioMax !== undefined ? filters.precioMax : null,
+    filter_operacion: filters.operacion ?? null,
+  };
+}
+
+export function hasActiveStructuredFilters(f: StructuredMatchFilters): boolean {
+  return (
+    f.filter_barrio !== null ||
+    f.filter_dormitorios !== null ||
+    f.filter_precio_min !== null ||
+    f.filter_precio_max !== null ||
+    f.filter_operacion !== null
+  );
 }
 
 export function extractPriceFromContent(content: string): string | undefined {

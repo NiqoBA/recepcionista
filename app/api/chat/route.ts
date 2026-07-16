@@ -13,7 +13,9 @@ import {
 import {
   applyHardFilters,
   extractPriceFromContent,
+  hasActiveStructuredFilters,
   parseQueryFilters,
+  toStructuredMatchFilters,
   type RankedChunk,
 } from "@/lib/filters";
 import {
@@ -120,7 +122,7 @@ export async function POST(req: Request): Promise<Response> {
 
   const { data: site, error: siteErr } = await supabase
     .from("sites")
-    .select("id, url, vertical")
+    .select("id, url, vertical, has_structured_metadata")
     .eq("tenant_id", tenant_id)
     .order("created_at", { ascending: true })
     .limit(1)
@@ -185,7 +187,13 @@ export async function POST(req: Request): Promise<Response> {
 
   // --- Retrieval ---
   const filters = parseQueryFilters(message);
-  // Over-fetch when excluding hubs so we still have enough property chunks
+  const structuredFilters = toStructuredMatchFilters(filters);
+  const useStructuredSql =
+    site.has_structured_metadata === true &&
+    filters.hasHardFilters &&
+    hasActiveStructuredFilters(structuredFilters);
+
+  // Over-fetch when excluding hubs / applying filters so we still have enough property chunks
   const matchCount = filters.hasHardFilters ? 24 : 6;
 
   const embedRes = await openai.embeddings.create({
@@ -197,36 +205,59 @@ export async function POST(req: Request): Promise<Response> {
     return jsonResponse({ error: "embedding failed" }, 500);
   }
 
-  const { data: matched, error: matchErr } = await supabase.rpc("match_chunks", {
-    query_embedding: queryEmbedding,
-    match_site_id: site.id,
-    match_count: matchCount,
-    match_threshold: 0.25,
-    filter_metadata: {},
-  });
+  let matched: unknown[] | null = null;
+  let matchErr: { message: string } | null = null;
+
+  if (useStructuredSql) {
+    // PROP (and similar): hard-filter on metadata jsonb in SQL, then semantic rank
+    chatDebug("retrieval=structured_sql", structuredFilters);
+    const res = await supabase.rpc("match_chunks_filtered", {
+      query_embedding: queryEmbedding,
+      match_site_id: site.id,
+      match_count: matchCount,
+      match_threshold: 0.15,
+      ...structuredFilters,
+    });
+    matched = res.data as unknown[] | null;
+    matchErr = res.error;
+  } else {
+    // Uruguargen (and sites without structured metadata): semantic only
+    chatDebug("retrieval=semantic_then_text_filter");
+    const res = await supabase.rpc("match_chunks", {
+      query_embedding: queryEmbedding,
+      match_site_id: site.id,
+      match_count: matchCount,
+      match_threshold: 0.25,
+      filter_metadata: {},
+    });
+    matched = res.data as unknown[] | null;
+    matchErr = res.error;
+  }
 
   if (matchErr) {
     return jsonResponse(
-      { error: `match_chunks failed: ${matchErr.message}` },
+      {
+        error: `match_chunks${useStructuredSql ? "_filtered" : ""} failed: ${matchErr.message}`,
+      },
       500,
     );
   }
 
-  const semantic: RankedChunk[] = (matched ?? []).map(
-    (row: {
+  const semantic: RankedChunk[] = (
+    (matched ?? []) as Array<{
       id: string;
       content: string;
       source_url: string;
       metadata: Record<string, unknown>;
       similarity: number;
-    }) => ({
-      id: row.id,
-      content: row.content,
-      source_url: row.source_url,
-      metadata: row.metadata ?? {},
-      similarity: row.similarity,
-    }),
-  );
+    }>
+  ).map((row) => ({
+    id: row.id,
+    content: row.content,
+    source_url: row.source_url,
+    metadata: row.metadata ?? {},
+    similarity: row.similarity,
+  }));
 
   function pageTypeOf(c: RankedChunk): string {
     const raw = c.metadata.page_type;
@@ -239,14 +270,27 @@ export async function POST(req: Request): Promise<Response> {
     retrievalPool = semantic.filter((c) => pageTypeOf(c) !== "hub");
   }
 
-  // Post-filter (or plain top-6), then dedupe by listing URL keeping best similarity.
+  // Post-filter only for sites WITHOUT structured metadata (Uruguargen path).
+  // Structured SQL already applied exact barrio/dorms/precio — do not soften with regex.
   let pool = retrievalPool;
-  if (filters.hasHardFilters) {
+  if (filters.hasHardFilters && !useStructuredSql) {
     const filtered = applyHardFilters(retrievalPool, filters).filter(
       (c) => pageTypeOf(c) !== "hub",
     );
     pool = filtered.length > 0 ? filtered : retrievalPool;
   }
+
+  chatDebug(
+    `retrieval results: ${semantic.length} raw → pool ${pool.length} (structured=${useStructuredSql})`,
+    pool.slice(0, 5).map((c) => ({
+      sku: c.metadata.sku,
+      barrio: c.metadata.barrio,
+      precio_usd: c.metadata.precio_usd,
+      dormitorios: c.metadata.dormitorios,
+      sim: c.similarity,
+      url: c.source_url,
+    })),
+  );
 
   const byUrl = new Map<string, RankedChunk>();
   for (const c of pool) {
