@@ -1,8 +1,8 @@
 import type { ReactNode } from "react";
 
 export const metadata = {
-  title: "Recepcionista — demo Uruguargen",
-  description: "Demo del widget de chat AI para inmobiliarias",
+  title: "Recepcionista Web — Uruguargen Inmobiliaria",
+  description: "Demo del recepcionista AI para Uruguargen",
 };
 
 export default function RootLayout({
@@ -12,7 +12,7 @@ export default function RootLayout({
 }) {
   return (
     <html lang="es">
-      <body style={{ margin: 0, background: "#f7f3ee" }}>{children}</body>
+      <body style={{ margin: 0 }}>{children}</body>
     </html>
   );
 }
