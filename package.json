@@ -4,6 +4,7 @@
   "private": true,
   "scripts": {
     "dev": "next dev",
+    "prebuild": "npm run widget:build",
     "build": "next build",
     "start": "next start",
     "ingest": "tsx scripts/ingest.ts",

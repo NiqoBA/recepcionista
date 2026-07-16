@@ -171,8 +171,9 @@ export function applyTitleDisambiguation<T extends SlotForDisambiguation>(
 }
 
 /**
- * For each [n] in raw model text, if a price appears in the preceding window
- * and that price is NOT in the cited slot content → reject that citation.
+ * For each [n] in raw model text, if a price appears in that citation's
+ * segment (text since the previous [n], or from start for the first) and
+ * that price is NOT in the cited slot content → reject that citation.
  */
 export function filterCitationsByPriceMatch(
   rawAssistant: string,
@@ -182,11 +183,21 @@ export function filterCitationsByPriceMatch(
   const slotByN = new Map(slots.map((s) => [s.n, s]));
   const pricesByCite = new Map<number, string[]>();
 
+  const markers: Array<{ n: number; index: number; end: number }> = [];
   const markerRe = /\[(\d+)\]/g;
   let m: RegExpExecArray | null;
   while ((m = markerRe.exec(rawAssistant)) !== null) {
-    const n = Number.parseInt(m[1], 10);
-    const window = rawAssistant.slice(Math.max(0, m.index - 140), m.index);
+    markers.push({
+      n: Number.parseInt(m[1], 10),
+      index: m.index,
+      end: m.index + m[0].length,
+    });
+  }
+
+  for (let i = 0; i < markers.length; i++) {
+    const { n, index } = markers[i];
+    const prevEnd = i === 0 ? 0 : markers[i - 1].end;
+    const window = rawAssistant.slice(prevEnd, index);
     const prices = extractPriceLabels(window);
     if (prices.length === 0) continue;
     const prev = pricesByCite.get(n) ?? [];

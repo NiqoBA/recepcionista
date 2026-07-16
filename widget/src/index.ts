@@ -6,6 +6,7 @@ interface BootConfig {
   tenantId: string;
   apiBase: string;
   businessName: string;
+  whatsappNumber?: string;
 }
 
 function readConfig(script: HTMLScriptElement): BootConfig | null {
@@ -18,7 +19,9 @@ function readConfig(script: HTMLScriptElement): BootConfig | null {
     script.getAttribute("data-api-base")?.trim() || window.location.origin;
   const businessName =
     script.getAttribute("data-business-name")?.trim() || "Asistente";
-  return { tenantId, apiBase, businessName };
+  const whatsappNumber =
+    script.getAttribute("data-whatsapp-number")?.trim() || undefined;
+  return { tenantId, apiBase, businessName, whatsappNumber };
 }
 
 function findScript(): HTMLScriptElement | null {
@@ -39,7 +42,7 @@ function boot(): void {
   }
   const config = readConfig(script);
   if (!config) return;
-  const { tenantId, apiBase, businessName } = config;
+  const { tenantId, apiBase, businessName, whatsappNumber } = config;
 
   const host = document.createElement("div");
   host.id = "recepcionista-widget-root";
@@ -52,6 +55,7 @@ function boot(): void {
 
   const ui = new WidgetUI(shadow, {
     businessName,
+    whatsappNumber,
     onSend: (text) => {
       void handleSend(text);
     },

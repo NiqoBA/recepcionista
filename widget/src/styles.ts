@@ -162,6 +162,14 @@ export const WIDGET_CSS = `
   border-bottom-left-radius: 4px;
 }
 
+.rw-msg--cta {
+  font-size: 13px;
+}
+
+.rw-msg--cta strong {
+  font-weight: 700;
+}
+
 .rw-msg--error {
   align-self: stretch;
   max-width: 100%;
@@ -293,6 +301,39 @@ export const WIDGET_CSS = `
 .rw-send:disabled {
   opacity: 0.5;
   cursor: not-allowed;
+}
+
+.rw-whatsapp {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 8px;
+  margin: 0 12px 12px;
+  padding: 10px 14px;
+  border-radius: 10px;
+  background: #25d366;
+  color: #fff;
+  font: inherit;
+  font-weight: 600;
+  font-size: 13px;
+  text-decoration: none;
+  transition: background 0.15s ease, transform 0.15s ease;
+}
+
+.rw-whatsapp:hover {
+  background: #1ebe57;
+  transform: translateY(-1px);
+}
+
+.rw-whatsapp:focus-visible {
+  outline: 2px solid var(--rw-accent);
+  outline-offset: 2px;
+}
+
+.rw-whatsapp svg {
+  width: 18px;
+  height: 18px;
+  flex-shrink: 0;
 }
 
 @media (max-width: 480px) {

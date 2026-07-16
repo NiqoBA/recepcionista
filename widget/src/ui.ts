@@ -11,6 +11,11 @@ export interface WidgetUIOptions {
   onSend: (text: string) => void;
   /** Fired when the user closes the panel (e.g. abort in-flight chat). */
   onClose?: () => void;
+  /**
+   * WhatsApp number for the fixed footer CTA (digits, with country code).
+   * If omitted, the WhatsApp button is not rendered.
+   */
+  whatsappNumber?: string;
 }
 
 const CHAT_ICON = `
@@ -18,6 +23,70 @@ const CHAT_ICON = `
   <path d="M4 4h16a2 2 0 0 1 2 2v9a2 2 0 0 1-2 2H9l-5 4v-4H4a2 2 0 0 1-2-2V6a2 2 0 0 1 2-2z"/>
 </svg>
 `;
+
+const WHATSAPP_ICON = `
+<svg viewBox="0 0 24 24" aria-hidden="true">
+  <path fill="currentColor" d="M17.472 14.382c-.297-.149-1.758-.867-2.03-.967-.273-.099-.471-.148-.67.15-.197.297-.767.966-.94 1.164-.173.199-.347.223-.644.075-.297-.15-1.255-.463-2.39-1.475-.883-.788-1.48-1.761-1.653-2.059-.173-.297-.018-.458.13-.606.134-.133.298-.347.446-.52.149-.174.198-.298.298-.497.099-.198.05-.371-.025-.52-.075-.149-.669-1.612-.916-2.207-.242-.579-.487-.5-.669-.51-.173-.008-.371-.01-.57-.01-.198 0-.52.074-.792.372-.272.297-1.04 1.016-1.04 2.479 0 1.462 1.065 2.875 1.213 3.074.149.198 2.096 3.2 5.077 4.487.709.306 1.262.489 1.694.625.712.227 1.36.195 1.871.118.571-.085 1.758-.719 2.006-1.413.248-.694.248-1.289.173-1.413-.074-.124-.272-.198-.57-.347m-5.421 7.403h-.004a9.87 9.87 0 0 1-5.031-1.378l-.361-.214-3.741.982.998-3.648-.235-.374a9.86 9.86 0 0 1-1.51-5.26c.001-5.45 4.436-9.884 9.888-9.884 2.64 0 5.122 1.03 6.988 2.898a9.825 9.825 0 0 1 2.893 6.994c-.003 5.47-4.435 9.89-9.885 9.89m8.413-18.297A11.815 11.815 0 0 0 12.05 0C5.495 0 .16 5.335.157 11.892c0 2.096.547 4.142 1.588 5.945L.057 24l6.305-1.654a11.882 11.882 0 0 0 5.683 1.448h.005c6.554 0 11.89-5.335 11.893-11.893a11.821 11.821 0 0 0-3.48-8.413z"/>
+</svg>
+`;
+
+function normalizeWhatsAppDigits(raw: string): string | null {
+  const digits = raw.replace(/\D/g, "");
+  return digits.length >= 8 ? digits : null;
+}
+
+/** Lead-capture closing line — always shown in bold in the widget. */
+const CONTACT_CTA_RE =
+  /Si alguna te interesa,\s*dejame tu nombre y un (?:tel[eé]fono|telefono) o (?:email|e-mail|mail) y un agente te contacta\.?/i;
+
+/**
+ * When property cards will render, keep only the intro (up to first ":")
+ * plus the contact CTA — drop redundant titles/prices listed in the text.
+ */
+function splitRecommendationCopy(text: string): { intro: string; cta: string } {
+  const trimmed = text.replace(/\s+/g, " ").trim();
+  const ctaMatch = trimmed.match(CONTACT_CTA_RE);
+  let cta = "";
+  let body = trimmed;
+  if (ctaMatch && ctaMatch.index !== undefined) {
+    cta = ctaMatch[0].trim();
+    body = trimmed.slice(0, ctaMatch.index).trim();
+  }
+
+  const colon = body.indexOf(":");
+  if (colon >= 0) {
+    body = body.slice(0, colon + 1).trim();
+  }
+
+  return { intro: body, cta };
+}
+
+function setAssistantHtml(el: HTMLElement, text: string): void {
+  el.textContent = "";
+  const ctaMatch = text.match(CONTACT_CTA_RE);
+  if (!ctaMatch || ctaMatch.index === undefined) {
+    el.textContent = text;
+    return;
+  }
+
+  const before = text.slice(0, ctaMatch.index).trimEnd();
+  const cta = ctaMatch[0].trim();
+  const after = text.slice(ctaMatch.index + ctaMatch[0].length);
+
+  if (before.trim()) {
+    el.appendChild(document.createTextNode(before.trim()));
+    el.appendChild(document.createElement("br"));
+  }
+
+  const strong = document.createElement("strong");
+  strong.className = "rw-msg-cta";
+  strong.textContent = cta;
+  el.appendChild(strong);
+
+  if (after.trim()) {
+    el.appendChild(document.createTextNode(after));
+  }
+}
 
 /**
  * Shadow-DOM UI shell: bubble + panel + message stream + property cards.
@@ -44,6 +113,20 @@ export class WidgetUI {
     style.textContent = WIDGET_CSS;
     shadow.appendChild(style);
 
+    const waDigits = options.whatsappNumber
+      ? normalizeWhatsAppDigits(options.whatsappNumber)
+      : null;
+    const waFooter = waDigits
+      ? `
+        <a class="rw-whatsapp"
+           href="https://wa.me/${waDigits}"
+           target="_blank"
+           rel="noopener noreferrer">
+          ${WHATSAPP_ICON}
+          <span>Escribinos por WhatsApp</span>
+        </a>`
+      : "";
+
     this.root = document.createElement("div");
     this.root.className = "rw-root";
     this.root.innerHTML = `
@@ -63,6 +146,7 @@ export class WidgetUI {
           <textarea class="rw-input" rows="1" placeholder="Escribí tu consulta…" aria-label="Mensaje"></textarea>
           <button type="submit" class="rw-send">Enviar</button>
         </form>
+        ${waFooter}
       </div>
       <button type="button" class="rw-bubble" aria-label="Abrir chat">${CHAT_ICON}</button>
     `;
@@ -127,7 +211,7 @@ export class WidgetUI {
   appendAssistant(text: string): HTMLElement {
     const el = document.createElement("div");
     el.className = "rw-msg rw-msg--assistant";
-    el.textContent = text;
+    setAssistantHtml(el, text);
     this.messagesEl.appendChild(el);
     this.scrollToBottom();
     return el;
@@ -165,14 +249,41 @@ export class WidgetUI {
   }
 
   endAssistantStream(cards: PropertyCard[]): void {
-    if (this.streamingBlock && cards.length > 0) {
+    const body = this.streamingBody;
+    const block = this.streamingBlock;
+    if (body) {
+      const raw = body.textContent ?? "";
+      if (cards.length > 0) {
+        const { intro, cta } = splitRecommendationCopy(raw);
+        body.textContent = intro;
+        if (block && cards.length > 0) {
+          const wrap = document.createElement("div");
+          wrap.className = "rw-cards";
+          for (const card of cards) {
+            wrap.appendChild(this.buildCard(card));
+          }
+          block.appendChild(wrap);
+        }
+        if (block && cta) {
+          const ctaEl = document.createElement("div");
+          ctaEl.className = "rw-msg rw-msg--assistant rw-msg--cta";
+          const strong = document.createElement("strong");
+          strong.textContent = cta;
+          ctaEl.appendChild(strong);
+          block.appendChild(ctaEl);
+        }
+      } else {
+        setAssistantHtml(body, raw.trim());
+      }
+    } else if (block && cards.length > 0) {
       const wrap = document.createElement("div");
       wrap.className = "rw-cards";
       for (const card of cards) {
         wrap.appendChild(this.buildCard(card));
       }
-      this.streamingBlock.appendChild(wrap);
+      block.appendChild(wrap);
     }
+
     this.streamingBody = null;
     this.streamingBlock = null;
     this.scrollToBottom();

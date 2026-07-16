@@ -1,7 +1,8 @@
 import * as esbuild from "esbuild";
-import { mkdirSync } from "node:fs";
+import { copyFileSync, mkdirSync } from "node:fs";
 
 mkdirSync("widget/dist", { recursive: true });
+mkdirSync("public", { recursive: true });
 
 const watch = process.argv.includes("--watch");
 
@@ -18,11 +19,34 @@ const options = {
   legalComments: "none",
 };
 
+function publishToPublic() {
+  copyFileSync("widget/dist/widget.js", "public/widget.js");
+  try {
+    copyFileSync("widget/dist/widget.js.map", "public/widget.js.map");
+  } catch {
+    // sourcemap optional
+  }
+  console.log("Copied → public/widget.js (served by Next/Vercel)");
+}
+
 if (watch) {
-  const ctx = await esbuild.context(options);
+  const ctx = await esbuild.context({
+    ...options,
+    plugins: [
+      {
+        name: "copy-to-public",
+        setup(build) {
+          build.onEnd((result) => {
+            if (result.errors.length === 0) publishToPublic();
+          });
+        },
+      },
+    ],
+  });
   await ctx.watch();
-  console.log("Watching widget/src → widget/dist/widget.js");
+  console.log("Watching widget/src → widget/dist + public/widget.js");
 } else {
   await esbuild.build(options);
   console.log("Built widget/dist/widget.js");
+  publishToPublic();
 }
