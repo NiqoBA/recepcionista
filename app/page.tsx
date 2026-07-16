@@ -105,6 +105,7 @@ export default function HomePage() {
         data-tenant-id="22877b13-a6ec-4ef1-90c1-0b81b65b20b1"
         data-business-name="Uruguargen"
         data-whatsapp-number="598096420120"
+        data-hint-text="¿Buscás alguna propiedad? Preguntame"
       />
     </>
   );

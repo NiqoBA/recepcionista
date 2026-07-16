@@ -16,7 +16,13 @@ export interface WidgetUIOptions {
    * If omitted, the WhatsApp button is not rendered.
    */
   whatsappNumber?: string;
+  /** Hint bubble text next to the launcher. */
+  hintText?: string;
 }
+
+const DEFAULT_HINT_TEXT = "¿Buscás alguna propiedad? Preguntame";
+const HINT_SHOW_DELAY_MS = 2500;
+const HINT_AUTO_HIDE_MS = 7000;
 
 const CHAT_ICON = `
 <svg viewBox="0 0 24 24" aria-hidden="true">
@@ -98,12 +104,19 @@ export class WidgetUI {
   private readonly typingEl: HTMLElement;
   private readonly inputEl: HTMLTextAreaElement;
   private readonly sendBtn: HTMLButtonElement;
+  private readonly hintEl: HTMLElement;
   private readonly onSend: (text: string) => void;
   private readonly onClose?: () => void;
   private busy = false;
   /** Live assistant bubble being streamed into (if any). */
   private streamingBody: HTMLElement | null = null;
   private streamingBlock: HTMLElement | null = null;
+  /** In-memory for this mount — once chat opens, hint never returns. */
+  private chatOpenedOnce = false;
+  private hintDismissed = false;
+  private hintShowTimer: ReturnType<typeof setTimeout> | null = null;
+  private hintHideTimer: ReturnType<typeof setTimeout> | null = null;
+  private readonly onDocPointerDown: (e: PointerEvent) => void;
 
   constructor(shadow: ShadowRoot, options: WidgetUIOptions) {
     this.onSend = options.onSend;
@@ -127,6 +140,9 @@ export class WidgetUI {
         </a>`
       : "";
 
+    const hintText =
+      options.hintText?.trim() || DEFAULT_HINT_TEXT;
+
     this.root = document.createElement("div");
     this.root.className = "rw-root";
     this.root.innerHTML = `
@@ -148,6 +164,10 @@ export class WidgetUI {
         </form>
         ${waFooter}
       </div>
+      <div class="rw-hint" role="status" aria-live="polite" hidden>
+        <span class="rw-hint-text"></span>
+        <button type="button" class="rw-hint-close" aria-label="Cerrar sugerencia">×</button>
+      </div>
       <button type="button" class="rw-bubble" aria-label="Abrir chat">${CHAT_ICON}</button>
     `;
 
@@ -158,13 +178,21 @@ export class WidgetUI {
     this.typingEl = this.root.querySelector(".rw-typing") as HTMLElement;
     this.inputEl = this.root.querySelector(".rw-input") as HTMLTextAreaElement;
     this.sendBtn = this.root.querySelector(".rw-send") as HTMLButtonElement;
+    this.hintEl = this.root.querySelector(".rw-hint") as HTMLElement;
+    const hintTextEl = this.hintEl.querySelector(".rw-hint-text") as HTMLElement;
+    hintTextEl.textContent = hintText;
 
     const bubble = this.root.querySelector(".rw-bubble") as HTMLButtonElement;
     const closeBtn = this.root.querySelector(".rw-close") as HTMLButtonElement;
+    const hintClose = this.root.querySelector(".rw-hint-close") as HTMLButtonElement;
     const form = this.root.querySelector(".rw-composer") as HTMLFormElement;
 
     bubble.addEventListener("click", () => this.setOpen(true));
     closeBtn.addEventListener("click", () => this.setOpen(false));
+    hintClose.addEventListener("click", (e) => {
+      e.stopPropagation();
+      this.dismissHint(true);
+    });
     form.addEventListener("submit", (e) => {
       e.preventDefault();
       this.submit();
@@ -176,19 +204,73 @@ export class WidgetUI {
       }
     });
 
+    this.onDocPointerDown = (e: PointerEvent) => {
+      if (this.hintDismissed || !this.hintEl.classList.contains("is-visible")) {
+        return;
+      }
+      const path = e.composedPath();
+      // Keep hint if interacting with it or the launcher (launcher opens chat → dismisses)
+      if (path.includes(this.hintEl) || path.includes(bubble)) return;
+      this.dismissHint(true);
+    };
+    document.addEventListener("pointerdown", this.onDocPointerDown, true);
+
     shadow.appendChild(this.root);
 
     this.appendAssistant(
       "Hola, ¿en qué te puedo ayudar? Contame qué estás buscando.",
     );
+
+    this.scheduleHint();
   }
 
   setOpen(open: boolean): void {
     this.root.classList.toggle("is-open", open);
     if (open) {
+      this.chatOpenedOnce = true;
+      this.dismissHint(true);
       this.inputEl.focus();
     } else {
       this.onClose?.();
+    }
+  }
+
+  private scheduleHint(): void {
+    if (this.chatOpenedOnce || this.hintDismissed) return;
+    this.clearHintTimers();
+    this.hintShowTimer = setTimeout(() => {
+      this.hintShowTimer = null;
+      if (this.chatOpenedOnce || this.hintDismissed) return;
+      this.hintEl.hidden = false;
+      // Force reflow so transition runs
+      void this.hintEl.offsetWidth;
+      this.hintEl.classList.add("is-visible");
+      this.hintHideTimer = setTimeout(() => {
+        this.hintHideTimer = null;
+        this.dismissHint(true);
+      }, HINT_AUTO_HIDE_MS);
+    }, HINT_SHOW_DELAY_MS);
+  }
+
+  private dismissHint(permanent: boolean): void {
+    if (permanent) this.hintDismissed = true;
+    this.clearHintTimers();
+    this.hintEl.classList.remove("is-visible");
+    window.setTimeout(() => {
+      if (!this.hintEl.classList.contains("is-visible")) {
+        this.hintEl.hidden = true;
+      }
+    }, 240);
+  }
+
+  private clearHintTimers(): void {
+    if (this.hintShowTimer !== null) {
+      clearTimeout(this.hintShowTimer);
+      this.hintShowTimer = null;
+    }
+    if (this.hintHideTimer !== null) {
+      clearTimeout(this.hintHideTimer);
+      this.hintHideTimer = null;
     }
   }
 

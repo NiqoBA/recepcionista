@@ -39,20 +39,21 @@ export const WIDGET_CSS = `
 .rw-bubble {
   width: 56px;
   height: 56px;
-  border: none;
+  border: 2px solid rgba(255, 255, 255, 0.9);
   border-radius: 50%;
-  background: var(--rw-ink);
-  color: #fff;
+  background: #ffffff;
+  color: var(--rw-ink);
   cursor: pointer;
   display: grid;
   place-items: center;
   box-shadow: var(--rw-shadow);
-  transition: transform 0.15s ease, background 0.15s ease;
+  transition: transform 0.15s ease, background 0.15s ease, color 0.15s ease, border-color 0.15s ease;
 }
 
 .rw-bubble:hover {
   transform: scale(1.04);
-  background: #1b2a4a;
+  background: #f4f6f8;
+  color: var(--rw-accent);
 }
 
 .rw-bubble:focus-visible {
@@ -85,8 +86,9 @@ export const WIDGET_CSS = `
 
 .rw-root.is-open .rw-bubble {
   background: var(--rw-accent);
+  color: #fff;
+  border-color: var(--rw-accent);
 }
-
 .rw-header {
   display: flex;
   align-items: center;
@@ -336,6 +338,76 @@ export const WIDGET_CSS = `
   flex-shrink: 0;
 }
 
+.rw-hint {
+  position: absolute;
+  right: 68px;
+  bottom: 8px;
+  max-width: min(240px, calc(100vw - 88px));
+  padding: 10px 28px 10px 12px;
+  background: var(--rw-ink);
+  color: #fff;
+  border-radius: 12px;
+  box-shadow: var(--rw-shadow);
+  font-size: 13px;
+  line-height: 1.35;
+  opacity: 0;
+  transform: translateX(6px);
+  pointer-events: none;
+  visibility: hidden;
+  transition: opacity 0.22s ease, transform 0.22s ease, visibility 0.22s;
+  z-index: 2;
+}
+
+.rw-hint.is-visible {
+  opacity: 1;
+  transform: translateX(0);
+  pointer-events: auto;
+  visibility: visible;
+}
+
+.rw-hint::after {
+  content: "";
+  position: absolute;
+  right: -5px;
+  bottom: 18px;
+  width: 10px;
+  height: 10px;
+  background: var(--rw-ink);
+  transform: rotate(45deg);
+  border-radius: 1px;
+}
+
+.rw-hint-text {
+  display: block;
+}
+
+.rw-hint-close {
+  position: absolute;
+  top: 2px;
+  right: 2px;
+  width: 22px;
+  height: 22px;
+  border: none;
+  border-radius: 6px;
+  background: transparent;
+  color: rgba(255, 255, 255, 0.75);
+  font-size: 16px;
+  line-height: 1;
+  cursor: pointer;
+  display: grid;
+  place-items: center;
+  padding: 0;
+}
+
+.rw-hint-close:hover {
+  color: #fff;
+  background: rgba(255, 255, 255, 0.12);
+}
+
+.rw-root.is-open .rw-hint {
+  display: none;
+}
+
 @media (max-width: 480px) {
   .rw-root {
     inset: auto 0 0 0;
@@ -346,6 +418,12 @@ export const WIDGET_CSS = `
     position: absolute;
     right: 16px;
     bottom: 16px;
+  }
+
+  .rw-hint {
+    right: 80px;
+    bottom: 24px;
+    max-width: min(220px, calc(100vw - 100px));
   }
 
   .rw-root.is-open .rw-bubble {
