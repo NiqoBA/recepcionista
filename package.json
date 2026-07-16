@@ -1,0 +1,31 @@
+{
+  "name": "recepcionista",
+  "version": "0.1.0",
+  "private": true,
+  "scripts": {
+    "dev": "next dev",
+    "build": "next build",
+    "start": "next start",
+    "ingest": "tsx scripts/ingest.ts",
+    "widget:build": "node widget/esbuild.config.mjs",
+    "widget:watch": "node widget/esbuild.config.mjs --watch"
+  },
+  "dependencies": {
+    "@supabase/supabase-js": "^2.50.0",
+    "cheerio": "^1.1.0",
+    "dotenv": "^16.5.0",
+    "next": "^15.3.4",
+    "openai": "^5.8.2",
+    "playwright": "^1.53.1",
+    "react": "^19.1.0",
+    "react-dom": "^19.1.0"
+  },
+  "devDependencies": {
+    "@types/node": "^22.15.32",
+    "@types/react": "^19.1.8",
+    "@types/react-dom": "^19.1.6",
+    "esbuild": "^0.25.12",
+    "tsx": "^4.20.3",
+    "typescript": "^5.8.3"
+  }
+}

@@ -1,0 +1,83 @@
+<!DOCTYPE html>
+<html lang="es">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>Demo cliente — Uruguargen (widget test)</title>
+    <style>
+      :root {
+        font-family: Georgia, "Times New Roman", serif;
+        color: #1a1a1a;
+        background: #f7f3ee;
+      }
+      body {
+        margin: 0;
+      }
+      header {
+        padding: 48px 24px 32px;
+        background: #2c3e2d;
+        color: #f7f3ee;
+      }
+      header h1 {
+        margin: 0 0 8px;
+        font-size: clamp(1.8rem, 4vw, 2.6rem);
+        font-weight: 500;
+      }
+      header p {
+        margin: 0;
+        max-width: 36rem;
+        opacity: 0.85;
+        line-height: 1.5;
+      }
+      main {
+        max-width: 720px;
+        margin: 0 auto;
+        padding: 32px 24px 120px;
+        line-height: 1.6;
+      }
+      .note {
+        margin-top: 32px;
+        padding: 16px;
+        border-left: 3px solid #2c3e2d;
+        background: #fff;
+        font-size: 0.95rem;
+      }
+      code {
+        font-family: ui-monospace, monospace;
+        font-size: 0.85em;
+      }
+    </style>
+  </head>
+  <body>
+    <header>
+      <h1>Uruguargen Inmobiliaria</h1>
+      <p>
+        Página de prueba que simula el sitio del cliente. El widget flota
+        abajo a la derecha y habla con el API local de Recepcionista.
+      </p>
+    </header>
+    <main>
+      <p>
+        En Ciudad de la Costa y alrededores ofrecemos casas y apartamentos
+        en venta y alquiler. Esta página es solo relleno para probar el
+        embed — no es el sitio real.
+      </p>
+      <p>
+        Probá preguntas como “tienen algo en Solymar con 2 dormitorios” o
+        “algo con vista al mar”.
+      </p>
+      <div class="note">
+        Requiere <code>npm run dev</code> (Next en :3000) y
+        <code>npm run widget:build</code> antes de abrir este HTML.
+        Tenant de prueba: uruguargen.com.uy.
+      </div>
+    </main>
+
+    <script
+      src="./dist/widget.js"
+      data-tenant-id="22877b13-a6ec-4ef1-90c1-0b81b65b20b1"
+      data-api-base="http://localhost:3000"
+      data-business-name="Uruguargen"
+    ></script>
+  </body>
+</html>
